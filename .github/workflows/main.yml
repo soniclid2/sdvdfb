@@ -1,0 +1,112 @@
+name: Windows Remote Desktop via Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  remote-access:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Enable & Secure RDP
+        run: |
+          $regPath = "HKLM:\System\CurrentControlSet\Control\Terminal Server"
+          $winstationPath = "$regPath\WinStations\RDP-Tcp"
+
+          # Allow remote connections and disable NLA
+          Set-ItemProperty -Path $regPath -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path $winstationPath -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path $winstationPath -Name "SecurityLayer" -Value 0 -Force
+
+          # Clear existing rules and open port 3389 using native PowerShell cmdlets
+          Remove-NetFirewallRule -Name "Tailscale-RDP-Access" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "Tailscale-RDP-Access" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 | Out-Null
+
+          Restart-Service -Name TermService -Force
+
+      - name: Provision Admin Account
+        run: |
+          $user = "RDP"
+          $passText = "Pacman@123"
+          $pwd = ConvertTo-SecureString $passText -AsPlainText -Force
+
+          # Create user and assign to necessary groups
+          New-LocalUser -Name $user -Password $pwd -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $user
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $user
+
+          # Validate creation
+          if (-not (Get-LocalUser -Name $user -ErrorAction SilentlyContinue)) {
+              throw "Failed to provision local user."
+          }
+
+      - name: Setup Tailscale Agent
+        run: |
+          $msiUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $outPath = Join-Path $env:TEMP "ts_installer.msi"
+
+          # Download and run the MSI silently
+          Invoke-RestMethod -Uri $msiUrl -OutFile $outPath
+          Start-Process msiexec.exe -ArgumentList "/i `"$outPath`" /quiet /norestart" -Wait -NoNewWindow
+          Remove-Item $outPath -Force
+
+      - name: Authenticate VPN & Get IP
+        run: |
+          $tsExe = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          $hostName = "gh-win-node-$env:GITHUB_RUN_ID"
+
+          # Connect to Tailscale network
+          & $tsExe up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=$hostName
+
+          $ipAddress = $null
+          $attempts = 0
+
+          # Poll until an IPv4 address is assigned
+          while ([string]::IsNullOrWhiteSpace($ipAddress) -and $attempts -lt 12) {
+              Start-Sleep -Seconds 5
+              $ipAddress = & $tsExe ip -4
+              $attempts++
+          }
+
+          if ([string]::IsNullOrWhiteSpace($ipAddress)) {
+              throw "Tailscale failed to obtain an IPv4 address."
+          }
+
+          # Export the IP to GitHub environment variables
+          "TS_IP=$ipAddress" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Keep-Alive & Display Connection Info
+        run: |
+          $targetIP = $env:TS_IP
+          Write-Host "Verifying RDP port on $targetIP..."
+
+          # Validate connectivity
+          $check = Test-NetConnection -ComputerName $targetIP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $check.TcpTestSucceeded) {
+              throw "Port 3389 is CLOSED or unreachable."
+          }
+
+          # Output credentials formatted clearly
+          Write-Output @"
+
+          ======================================
+          REMOTE DESKTOP CONNECTION DETAILS
+          --------------------------------------
+          Host IP  : $targetIP
+          Username : RDP
+          Password : Pacman@123
+          ======================================
+
+          "@
+
+          # Infinite loop to keep runner alive
+          try {
+              while ($true) {
+                  Write-Host "[$(Get-Date)] Session is active. Cancel the workflow in GitHub to stop."
+                  Start-Sleep -Seconds 300
+              }
+          }
+          catch {
+              Write-Host "Exiting gracefully."
+          }
